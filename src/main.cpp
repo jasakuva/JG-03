@@ -1,6 +1,8 @@
 #include <Arduino.h>
 #include <Servo.h>
 #include <Wire.h>
+#include "JG01Ble.h"
+#include "JG01SettingsStore.h"
 
 namespace {
 constexpr uint8_t ImuAddress = 0x6A;
@@ -29,6 +31,7 @@ constexpr uint32_t ControlLoopPeriodMs = 5;
 constexpr uint32_t SerialPeriodMs = 200;
 
 Servo servoOutput;
+JG01ControlParams jg01Params;
 
 volatile uint32_t controlRiseUs = 0;
 volatile uint32_t controlPulseUs = 0;
@@ -200,6 +203,10 @@ void setup() {
   delay(100);
   Serial.println("BOOT");
 
+  jg01StoreBegin();
+  jg01LoadActive(jg01Params);
+  JG01Ble::begin(jg01Params);
+
   pinMode(ControlInputPin, INPUT);
   pinMode(GainInputPin, INPUT);
   attachInterrupt(digitalPinToInterrupt(ControlInputPin), controlPwmIsr, CHANGE);
@@ -227,6 +234,7 @@ void setup() {
 }
 
 void loop() {
+  JG01Ble::loop(jg01Params);
   digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
   const uint32_t now = millis();
 
@@ -257,9 +265,10 @@ void loop() {
   float temperature = 0.0f;
   const bool imuReadOk = imuReady && readImu(ax, ay, az, gx, gy, gz, temperature);
 
-  const float gain = (gainUs - RcMinUs) /
-                     static_cast<float>(RcMaxUs - RcMinUs);
-  const float correctionUs = gain * gz * YawCorrectionUsPerDps;
+  const float gainInput = (gainUs - RcMinUs) /
+                          static_cast<float>(RcMaxUs - RcMinUs);
+  const float configuredGain = jg01Params.gain == 0.0f ? 1.0f : jg01Params.gain;
+  const float correctionUs = gainInput * configuredGain * gz * YawCorrectionUsPerDps;
   uint16_t outputUs = ServoCenterUs;
   if (rcValid && imuReadOk) {
     outputUs = constrain(static_cast<int32_t>(controlUs + correctionUs),
