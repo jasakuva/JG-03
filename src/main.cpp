@@ -1,8 +1,10 @@
 #include <Arduino.h>
-#include <Servo.h>
 #include <Wire.h>
 #include "JG01Ble.h"
 #include "JG01SettingsStore.h"
+#include "JG03Control.h"
+#include "JG03ServoOut.h"
+#include "JG03PwmIn.h"
 
 namespace {
 constexpr uint8_t ImuAddress = 0x6A;
@@ -11,59 +13,39 @@ constexpr uint8_t WhoAmIValue = 0x6A;
 constexpr uint8_t Ctrl1XlRegister = 0x10;
 constexpr uint8_t Ctrl2GRegister = 0x11;
 constexpr uint8_t Ctrl3CRegister = 0x12;
-constexpr uint8_t OutxLGRegister = 0x22;
-constexpr uint8_t OutTempLRegister = 0x20;
+constexpr uint8_t OutTempLRegister = 0x20;  // temp, gyro xyz, accel xyz: 14 bytes
+
+// 833 Hz output rate for both, faster than the 400 Hz control loop.
+constexpr uint8_t Ctrl1XlValue = 0x78;  // 833 Hz, +-4 g
+constexpr uint8_t Ctrl2GValue = 0x78;   // 833 Hz, +-1000 dps
+constexpr uint8_t Ctrl3CValue = 0x44;   // BDU + register auto-increment
+constexpr float AccelScaleMs2 = 0.000122f * 9.80665f;  // 0.122 mg/LSB -> m/s^2
+constexpr float GyroScaleDps = 0.035f;                 // 35 mdps/LSB
+constexpr float TemperatureOffsetC = 25.0f;
 
 constexpr uint8_t ControlInputPin = D0;
 constexpr uint8_t GainInputPin = D1;
 constexpr uint8_t ServoOutputPin = D2;
 
-constexpr uint16_t RcMinUs = 1000;
-constexpr uint16_t RcMaxUs = 2000;
-constexpr uint16_t ServoCenterUs = 1500;
+// Same signal timeout as JG-01 (pulse range 800..2200 us is in JG03PwmIn).
 constexpr uint32_t RcTimeoutUs = 100000;
-constexpr float YawCorrectionUsPerDps = 2.0f;
 
-constexpr float AccelScaleG = 0.000061f;
-constexpr float GyroScaleDps = 0.00875f;
-constexpr float TemperatureOffsetC = 25.0f;
-constexpr uint32_t ControlLoopPeriodMs = 5;
 constexpr uint32_t SerialPeriodMs = 200;
 
-Servo servoOutput;
+// DEBUG: true = gyro correction off (treated as gain channel at 1000 us), so
+// the servo only follows the receiver. For finding where servo jitter comes from.
+constexpr bool DebugForceGyroOff = false;
+
+JG03ServoOut servoOutput;
 JG01ControlParams jg01Params;
 
-volatile uint32_t controlRiseUs = 0;
-volatile uint32_t controlPulseUs = 0;
-volatile uint32_t controlUpdatedUs = 0;
-volatile uint32_t gainRiseUs = 0;
-volatile uint32_t gainPulseUs = 0;
-volatile uint32_t gainUpdatedUs = 0;
 
-uint32_t nextSampleAt = 0;
+uint32_t nextLoopUs = 0;
 uint32_t nextSerialAt = 0;
 uint32_t nextImuRetryAt = 0;
+uint32_t loopMaxUs = 0;
+uint16_t steerMinUs = 0xFFFF, steerMaxUs = 0;  // raw steering input range per CSV line
 bool imuReady = false;
-
-void controlPwmIsr() {
-  const uint32_t now = micros();
-  if (digitalRead(ControlInputPin)) {
-    controlRiseUs = now;
-  } else if (controlRiseUs != 0) {
-    controlPulseUs = now - controlRiseUs;
-    controlUpdatedUs = now;
-  }
-}
-
-void gainPwmIsr() {
-  const uint32_t now = micros();
-  if (digitalRead(GainInputPin)) {
-    gainRiseUs = now;
-  } else if (gainRiseUs != 0) {
-    gainPulseUs = now - gainRiseUs;
-    gainUpdatedUs = now;
-  }
-}
 
 bool writeRegister(uint8_t reg, uint8_t value) {
   Wire1.beginTransmission(ImuAddress);
@@ -109,89 +91,116 @@ bool initializeImu() {
     return false;
   }
 
-  return writeRegister(Ctrl1XlRegister, 0x60) &&
-         writeRegister(Ctrl2GRegister, 0x60) &&
-         writeRegister(Ctrl3CRegister, 0x44);
+  return writeRegister(Ctrl1XlRegister, Ctrl1XlValue) &&
+         writeRegister(Ctrl2GRegister, Ctrl2GValue) &&
+         writeRegister(Ctrl3CRegister, Ctrl3CValue);
 }
 
+// One 14-byte I2C read: temperature, gyro and accelerometer.
+// Accelerometer in m/s^2 and gyro in deg/s, the same units JG-01 uses.
 bool readImu(float &ax, float &ay, float &az, float &gx, float &gy,
              float &gz, float &temperature) {
-  uint8_t raw[12] = {};
-  uint8_t rawTemperature[2] = {};
-  if (!readRegisters(OutxLGRegister, raw, sizeof(raw)) ||
-      !readRegisters(OutTempLRegister, rawTemperature, sizeof(rawTemperature))) {
+  uint8_t raw[14] = {};
+  if (!readRegisters(OutTempLRegister, raw, sizeof(raw))) {
     return false;
   }
 
-  const int16_t rawGx = toInt16(raw[0], raw[1]);
-  const int16_t rawGy = toInt16(raw[2], raw[3]);
-  const int16_t rawGz = toInt16(raw[4], raw[5]);
-  const int16_t rawAx = toInt16(raw[6], raw[7]);
-  const int16_t rawAy = toInt16(raw[8], raw[9]);
-  const int16_t rawAz = toInt16(raw[10], raw[11]);
-  const int16_t rawTemperatureValue = toInt16(rawTemperature[0], rawTemperature[1]);
-
-  ax = rawAx * AccelScaleG;
-  ay = rawAy * AccelScaleG;
-  az = rawAz * AccelScaleG;
-  gx = rawGx * GyroScaleDps;
-  gy = rawGy * GyroScaleDps;
-  gz = rawGz * GyroScaleDps;
-  temperature = TemperatureOffsetC + rawTemperatureValue / 256.0f;
+  temperature = TemperatureOffsetC + toInt16(raw[0], raw[1]) / 256.0f;
+  gx = toInt16(raw[2], raw[3]) * GyroScaleDps;
+  gy = toInt16(raw[4], raw[5]) * GyroScaleDps;
+  gz = toInt16(raw[6], raw[7]) * GyroScaleDps;
+  ax = toInt16(raw[8], raw[9]) * AccelScaleMs2;
+  ay = toInt16(raw[10], raw[11]) * AccelScaleMs2;
+  az = toInt16(raw[12], raw[13]) * AccelScaleMs2;
   return true;
 }
 
-void readRcInputs(uint16_t &controlUs, uint16_t &gainUs, bool &valid) {
-  uint32_t localControlPulse;
-  uint32_t localControlUpdated;
-  uint32_t localGainPulse;
-  uint32_t localGainUpdated;
-
-  noInterrupts();
-  localControlPulse = controlPulseUs;
-  localControlUpdated = controlUpdatedUs;
-  localGainPulse = gainPulseUs;
-  localGainUpdated = gainUpdatedUs;
-  interrupts();
-
-  const uint32_t now = micros();
-  valid = localControlPulse >= RcMinUs && localControlPulse <= RcMaxUs &&
-          localGainPulse >= RcMinUs && localGainPulse <= RcMaxUs &&
-          now - localControlUpdated <= RcTimeoutUs &&
-          now - localGainUpdated <= RcTimeoutUs;
-
-  controlUs = constrain(localControlPulse, RcMinUs, RcMaxUs);
-  gainUs = constrain(localGainPulse, RcMinUs, RcMaxUs);
+// Like JG-01 calibrateImu(): if the car is standing still at boot, take the
+// accelerometer reading as the zero point for the lateral acceleration term
+// (acc_lat_multip). Gives up after ~3 s and then runs without it.
+void calibrateAccel() {
+  constexpr int Samples = 20;
+  constexpr int IntervalMs = 25;
+  constexpr float AccelThreshold = 0.10f;  // m/s^2 change between samples
+  constexpr float GyroThreshold = 2.0f;    // deg/s
+  const uint32_t start = millis();
+  while (millis() - start < 3000) {
+    float sx = 0, sy = 0, sz = 0, sgz = 0, lastX = 0, lastY = 0, lastZ = 0, maxDelta = 0, maxGyro = 0;
+    bool ok = true;
+    for (int i = 0; i < Samples && ok; ++i) {
+      float ax, ay, az, gx, gy, gz, t;
+      ok = readImu(ax, ay, az, gx, gy, gz, t);
+      if (!ok) break;
+      if (i > 0) {
+        maxDelta = max(maxDelta, fabsf(ax - lastX));
+        maxDelta = max(maxDelta, fabsf(ay - lastY));
+        maxDelta = max(maxDelta, fabsf(az - lastZ));
+      }
+      maxGyro = max(maxGyro, fabsf(gz));
+      lastX = ax; lastY = ay; lastZ = az;
+      sx += ax; sy += ay; sz += az; sgz += gz;
+      delay(IntervalMs);
+    }
+    if (ok && maxDelta <= AccelThreshold && maxGyro <= GyroThreshold) {
+      JG03Control::setAccelCalibration(sx / Samples, sy / Samples, sz / Samples);
+      JG03Control::setGyroBias(sgz / Samples);
+      Serial.print("ACC_GYRO_CALIBRATED gz_bias_dps=");
+      Serial.println(sgz / Samples, 2);
+      return;
+    }
+  }
+  Serial.println("ACC_CALIBRATION_SKIPPED (not still)");
 }
 
-void printStatus(uint16_t controlUs, uint16_t gainUs, float yawRate,
-                 uint16_t servoUs, bool rcValid, float ax, float ay, float az,
-                 float gx, float gy, float gz, float temperature) {
+void readRcInputs(JG03Control::Inputs &in) {
+  JG03PwmIn::Pulse steer, gain;
+  JG03PwmIn::read(steer, gain);
+  const uint32_t now = micros();
+  in.steerUs = steer.widthUs;
+  in.gainUs = gain.widthUs;
+  in.steerValid = steer.updatedUs != 0 && now - steer.updatedUs <= RcTimeoutUs;
+  in.gainValid = gain.updatedUs != 0 && now - gain.updatedUs <= RcTimeoutUs;
+}
+
+void printStatus(const JG03Control::Inputs &in, const JG03Control::Outputs &o,
+                 float gx, float gy, float temperature) {
   Serial.print(millis());
   Serial.print(',');
-  Serial.print(controlUs);
+  Serial.print(in.steerUs);
   Serial.print(',');
-  Serial.print(gainUs);
+  Serial.print(in.gainUs);
   Serial.print(',');
-  Serial.print(rcValid ? 1 : 0);
+  Serial.print((in.steerValid ? 1 : 0) + (in.gainValid ? 2 : 0));
   Serial.print(',');
-  Serial.print(ax, 4);
+  Serial.print(in.ax, 3);
   Serial.print(',');
-  Serial.print(ay, 4);
+  Serial.print(in.ay, 3);
   Serial.print(',');
-  Serial.print(az, 4);
+  Serial.print(in.az, 3);
   Serial.print(',');
-  Serial.print(gx, 3);
+  Serial.print(gx, 2);
   Serial.print(',');
-  Serial.print(gy, 3);
+  Serial.print(gy, 2);
   Serial.print(',');
-  Serial.print(gz, 3);
+  Serial.print(in.gz, 2);
   Serial.print(',');
-  Serial.print(yawRate, 3);
+  Serial.print(o.yawRateFilt, 2);
   Serial.print(',');
-  Serial.print(temperature, 2);
+  Serial.print(temperature, 1);
   Serial.print(',');
-  Serial.println(servoUs);
+  Serial.print(o.servoUs);
+  Serial.print(',');
+  Serial.print(o.corr, 1);
+  Serial.print(',');
+  Serial.print(o.normSteering, 3);
+  Serial.print(',');
+  Serial.print(o.driftValue, 2);
+  Serial.print(',');
+  Serial.print(loopMaxUs);
+  Serial.print(',');
+  Serial.print(steerMinUs);
+  Serial.print(',');
+  Serial.println(steerMaxUs);
 }
 } // namespace
 
@@ -200,43 +209,73 @@ void setup() {
   digitalWrite(LED_BUILTIN, LOW);
 
   Serial.begin(115200);
+  // Wait up to 3 s for the serial monitor so the SETUP lines are not lost.
+  while (!Serial && millis() < 10000) delay(10);  // debug: wait up to 10 s for the monitor
   delay(100);
   Serial.println("BOOT");
 
+  Serial.println("SETUP 1 store");
   jg01StoreBegin();
   jg01LoadActive(jg01Params);
+  Serial.println("SETUP 2 ble");
   JG01Ble::begin(jg01Params);
+  Serial.println("SETUP 3 rc+servo");
 
-  pinMode(ControlInputPin, INPUT);
-  pinMode(GainInputPin, INPUT);
-  attachInterrupt(digitalPinToInterrupt(ControlInputPin), controlPwmIsr, CHANGE);
-  attachInterrupt(digitalPinToInterrupt(GainInputPin), gainPwmIsr, CHANGE);
+  // After BLE: the hardware pulse capture is wired through the SoftDevice.
+  if (!JG03PwmIn::begin(ControlInputPin, GainInputPin)) {
+    Serial.println("PWM_IN_INIT_ERROR");
+  }
 
-  servoOutput.attach(ServoOutputPin, RcMinUs, RcMaxUs);
-  servoOutput.writeMicroseconds(ServoCenterUs);
+  if (!servoOutput.begin(ServoOutputPin, jg01Params.servo_hz)) {
+    Serial.println("SERVO_PWM_INIT_ERROR");
+  }
 
+  Serial.println("SETUP 4 imu");
+  // Debug: green LED (active low) on while the IMU is being set up.
+  pinMode(LED_GREEN, OUTPUT);
+  digitalWrite(LED_GREEN, LOW);
   pinMode(PIN_LSM6DS3TR_C_POWER, OUTPUT);
+  // The IMU is powered from this pin (P1.08). Like Seeed's LSM6DS3 library,
+  // use high drive: with standard drive the voltage sags, the IMU does not
+  // start and the I2C bus stays stuck, so Wire1 waits forever.
+  NRF_P1->PIN_CNF[8] = (GPIO_PIN_CNF_DIR_Output << GPIO_PIN_CNF_DIR_Pos) |
+                       (GPIO_PIN_CNF_INPUT_Disconnect << GPIO_PIN_CNF_INPUT_Pos) |
+                       (GPIO_PIN_CNF_PULL_Disabled << GPIO_PIN_CNF_PULL_Pos) |
+                       (GPIO_PIN_CNF_DRIVE_H0H1 << GPIO_PIN_CNF_DRIVE_Pos) |
+                       (GPIO_PIN_CNF_SENSE_Disabled << GPIO_PIN_CNF_SENSE_Pos);
   digitalWrite(PIN_LSM6DS3TR_C_POWER, HIGH);
-  delay(10);
+  delay(50);
+  Serial.println("SETUP 4a imu powered");
   Wire1.begin();
   Wire1.setClock(400000);
+  Serial.println("SETUP 4b wire1 ok");
 
-  Serial.println("time_ms,control_us,gain_us,rc_valid,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,yaw_rate_dps,temp_c,servo_us");
   imuReady = initializeImu();
   if (imuReady) {
     Serial.println("IMU_READY");
+    delay(50);  // let the new output rate settle
+    calibrateAccel();
   } else {
     Serial.println("IMU_INIT_ERROR");
     nextImuRetryAt = millis() + 1000;
   }
-  nextSampleAt = millis();
-  nextSerialAt = nextSampleAt;
+
+  Serial.println("time_ms,control_us,gain_us,rc_valid,ax_ms2,ay_ms2,az_ms2,gx_dps,gy_dps,gz_dps,yaw_rate_dps,temp_c,servo_us,corr_us,steer_norm,drift,loop_max_us,steer_min_us,steer_max_us");
+  JG03Control::reset();
+  Serial.println("SETUP DONE");
+  digitalWrite(LED_GREEN, HIGH);
+  nextLoopUs = micros();
+  nextSerialAt = millis();
 }
 
 void loop() {
+  static bool firstLoop = true;
+  if (firstLoop) { firstLoop = false; Serial.println("LOOP START"); }
   JG01Ble::loop(jg01Params);
-  digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
   const uint32_t now = millis();
+  // LED: 1 Hz heartbeat while loop() runs, 5 Hz in EPA settings mode.
+  // Steady LED = loop stalled.
+  digitalWrite(LED_BUILTIN, JG03Control::epaMode() ? (now / 100) % 2 : (now / 500) % 2);
 
   if (!imuReady && static_cast<int32_t>(now - nextImuRetryAt) >= 0) {
     imuReady = initializeImu();
@@ -246,47 +285,65 @@ void loop() {
     }
   }
 
-  if (static_cast<int32_t>(now - nextSampleAt) < 0) {
+  const uint32_t startUs = micros();
+  if (static_cast<int32_t>(startUs - nextLoopUs) < 0) {
     return;
   }
-  nextSampleAt += ControlLoopPeriodMs;
-
-  uint16_t controlUs = ServoCenterUs;
-  uint16_t gainUs = RcMinUs;
-  bool rcValid = false;
-  readRcInputs(controlUs, gainUs, rcValid);
-
-  float ax = 0.0f;
-  float ay = 0.0f;
-  float az = 0.0f;
-  float gx = 0.0f;
-  float gy = 0.0f;
-  float gz = 0.0f;
-  float temperature = 0.0f;
-  const bool imuReadOk = imuReady && readImu(ax, ay, az, gx, gy, gz, temperature);
-
-  const float gainInput = (gainUs - RcMinUs) /
-                          static_cast<float>(RcMaxUs - RcMinUs);
-  const float configuredGain = jg01Params.gain == 0.0f ? 1.0f : jg01Params.gain;
-  const float correctionUs = gainInput * configuredGain * gz * YawCorrectionUsPerDps;
-  uint16_t outputUs = ServoCenterUs;
-  if (rcValid && imuReadOk) {
-    outputUs = constrain(static_cast<int32_t>(controlUs + correctionUs),
-                         RcMinUs, RcMaxUs);
+  nextLoopUs += JG03Control::LoopPeriodUs;
+  // If we fell far behind (e.g. a long blocking call), do not try to catch up.
+  if (static_cast<int32_t>(startUs - nextLoopUs) > static_cast<int32_t>(4 * JG03Control::LoopPeriodUs)) {
+    nextLoopUs = startUs + JG03Control::LoopPeriodUs;
   }
-  servoOutput.writeMicroseconds(outputUs);
 
-  if (!imuReadOk) {
-    if (static_cast<int32_t>(now - nextSerialAt) >= 0) {
-      Serial.println("IMU_READ_ERROR");
-      nextSerialAt += SerialPeriodMs;
-    }
-    return;
-  }
+  JG03Control::Inputs in;
+  readRcInputs(in);
+  if (DebugForceGyroOff) in.gainValid = false;
+  if (in.steerUs < steerMinUs) steerMinUs = in.steerUs;
+  if (in.steerUs > steerMaxUs) steerMaxUs = in.steerUs;
+
+  float gx = 0.0f, gy = 0.0f, temperature = 0.0f;
+  in.imuValid = imuReady && readImu(in.ax, in.ay, in.az, gx, gy, in.gz, temperature);
+
+  const JG03Control::Outputs out = JG03Control::step(in, jg01Params);
+  servoOutput.setHz(jg01Params.servo_hz);  // no-op unless servo_hz changed
+  servoOutput.writeMicroseconds(out.servoUs);
+
+  const uint32_t tookUs = micros() - startUs;
+  if (tookUs > loopMaxUs) loopMaxUs = tookUs;
 
   if (static_cast<int32_t>(now - nextSerialAt) >= 0) {
-    printStatus(controlUs, gainUs, gz, outputUs, rcValid, ax, ay, az, gx, gy,
-                gz, temperature);
-    nextSerialAt += SerialPeriodMs;
+    nextSerialAt = now + SerialPeriodMs;
+    // DEBUG: active control parameters every 2 s.
+    static uint8_t paramLineCounter = 0;
+    if (++paramLineCounter >= 10) {
+      paramLineCounter = 0;
+      const JG01ControlParams &p = jg01Params;
+      Serial.print("PARAMS gain="); Serial.print(p.gain, 3);
+      Serial.print(" pid_p="); Serial.print(p.pid_p, 3);
+      Serial.print(" pid_d="); Serial.print(p.pid_d, 3);
+      Serial.print(" max_d_corr="); Serial.print(p.max_d_corr, 3);
+      Serial.print(" corr_lp_hz="); Serial.print(p.corr_lp_hz, 1);
+      Serial.print(" gyro_lp_hz="); Serial.print(p.gyro_lp_hz);
+      Serial.print(" exp="); Serial.print(p.correction_exp, 2);
+      Serial.print(" steering_prio="); Serial.print(p.steering_prio, 2);
+      Serial.print(" thr/str="); Serial.print(p.steer_prio_thr, 2); Serial.print('/'); Serial.print(p.steer_prio_str, 2);
+      Serial.print(" st2="); Serial.print(p.st_prio_2_th, 2); Serial.print('/'); Serial.print(p.st_prio_2_gain, 2);
+      Serial.print(" rollmaxcorr="); Serial.print(p.rollmaxcorr);
+      Serial.print(" acc_lat_multip="); Serial.print(p.acc_lat_multip, 2);
+      Serial.print(" dd_mult="); Serial.print(p.dd_multiplier, 2);
+      Serial.print(" orient="); Serial.print(p.imu_orientation);
+      Serial.print(" epa="); Serial.print(p.epa_low_us); Serial.print('/'); Serial.print(p.epa_center_us); Serial.print('/'); Serial.print(p.epa_high_us);
+      Serial.print(" gyro_off="); Serial.print(DebugForceGyroOff ? 1 : 0);
+      Serial.print(" pre_shape_corr="); Serial.println(out.gyroCorrection, 1);
+      JG03PwmIn::printDiagnostics(Serial);
+    }
+    if (!in.imuValid) {
+      Serial.println("IMU_READ_ERROR");
+    } else {
+      printStatus(in, out, gx, gy, temperature);
+    }
+    loopMaxUs = 0;
+    steerMinUs = 0xFFFF;
+    steerMaxUs = 0;
   }
 }

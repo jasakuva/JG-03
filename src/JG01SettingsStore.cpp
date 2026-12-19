@@ -33,6 +33,13 @@ void readParams(Adafruit_LittleFS_Namespace::File& file, JG01ControlParams& p) {
     String name = line.substring(0, equals); String value = unesc(line.substring(equals + 1));
     if (name.startsWith("table_left_")) { int i = name.substring(11).toInt(); if (i >= 0 && i < 9) p.table_left[i] = value.toInt(); continue; }
     if (name.startsWith("table_right_")) { int i = name.substring(12).toInt(); if (i >= 0 && i < 9) p.table_right[i] = value.toInt(); continue; }
+    // EPA and reverse values are stored in the profile but are not app
+    // parameters (list_params), so jg01SetText() does not know them.
+#define READ_INT(n) if (name == #n) { p.n = value.toInt(); continue; }
+    READ_INT(epa_low_us) READ_INT(epa_center_us) READ_INT(epa_high_us)
+    READ_INT(epa_t_low_us) READ_INT(epa_t_center_us) READ_INT(epa_t_high_us)
+    READ_INT(steer_in_reverse) READ_INT(dual_servo_left_reverse) READ_INT(dual_servo_right_reverse)
+#undef READ_INT
     jg01SetText(p, name, value, nullptr);
   }
 }

@@ -1,5 +1,6 @@
 #include "JG01SettingsApi.h"
 #include "JG01SettingsStore.h"
+#include "JG03Control.h"
 
 namespace {
 String field(const String& json, const char* name) {
@@ -23,6 +24,18 @@ String field(const String& json, const char* name) {
 }
 String esc(const String& in) { String out; for (size_t i = 0; i < in.length(); ++i) { char c = in[i]; if (c == '\\') out += "\\\\"; else if (c == '"') out += "\\\""; else out += c; } return out; }
 String error(const String& cmd, const String& text) { return "{\"ok\":false,\"cmd\":\"" + esc(cmd) + "\",\"error\":\"" + esc(text) + "\"}"; }
+// Same fields as JG-01 epaResponse(). JG-03 has no throttle input, so the
+// throttle values are the stored ones and the live throttle reads 1500.
+String epaResponse(const String& cmd, const JG01ControlParams& p) {
+  const String steer = String(JG03Control::liveSteerInUs());
+  return "{\"ok\":true,\"cmd\":\"" + cmd + "\"" +
+         ",\"steer\":" + steer + ",\"throttle\":1500" +
+         ",\"steering_input\":" + steer + ",\"throttle_input\":1500" +
+         ",\"steer_in\":" + steer + ",\"steering_in\":" + steer + ",\"throttle_in\":1500" +
+         ",\"epa_low\":" + String(p.epa_low_us) + ",\"epa_center\":" + String(p.epa_center_us) + ",\"epa_high\":" + String(p.epa_high_us) +
+         ",\"epa_t_low\":" + String(p.epa_t_low_us) + ",\"epa_t_center\":" + String(p.epa_t_center_us) + ",\"epa_t_high\":" + String(p.epa_t_high_us) +
+         ",\"epa_disabled\":" + String(JG03Control::epaMode() ? "true" : "false") + "}";
+}
 String profileList() { String out = "["; for (int i = 0; i < JG01_PROFILE_COUNT; ++i) { if (i) out += ","; out += "{\"id\":" + String(i + 1) + ",\"name\":\"" + esc(jg01ProfileName(i)) + "\"}"; } return out + "]"; }
 }
 
@@ -66,7 +79,22 @@ String handle(const String& request, JG01ControlParams& params) {
   if (cmd == "set_profile_switch") { if (!jg01SetProfileSwitch(field(request, "secondary").toInt() - 1, field(request, "switch_channel").toInt())) return error(cmd, "invalid_switch_channel"); return "{\"ok\":true,\"cmd\":\"set_profile_switch\"}"; }
   if (cmd == "copy_profile") { int to = field(request, "to").toInt() - 1; if (to < 0 || to >= JG01_PROFILE_COUNT || !jg01CopyProfile(jg01ActiveProfile(), to)) return error(cmd, "copy_failed"); return "{\"ok\":true,\"cmd\":\"copy_profile\",\"to\":" + String(to + 1) + "}"; }
   if (cmd == "get_logging" || cmd == "start_logging" || cmd == "stop_logging") return "{\"ok\":true,\"cmd\":\"" + cmd + "\",\"running\":false,\"started_us\":0,\"dropped_samples\":0}";
-  if (cmd == "enter_epa" || cmd == "exit_epa" || cmd == "get_epa" || cmd == "capture_epa" || cmd == "save_epa") return "{\"ok\":true,\"cmd\":\"" + cmd + "\",\"steer\":1500,\"throttle\":1500,\"steering_input\":1500,\"throttle_input\":1500,\"epa_low\":" + String(params.epa_low_us) + ",\"epa_center\":" + String(params.epa_center_us) + ",\"epa_high\":" + String(params.epa_high_us) + "}";
+  if (cmd == "enter_epa") { JG03Control::setEpaMode(true); return epaResponse(cmd, params); }
+  if (cmd == "exit_epa") { JG03Control::setEpaMode(false); return epaResponse(cmd, params); }
+  if (cmd == "get_epa") return epaResponse(cmd, params);
+  if (cmd == "capture_epa") {
+    const String point = field(request, "point");
+    if (!point.length()) return error(cmd, "missing_point");
+    JG03Control::setEpaMode(true);
+    const int steer = JG03Control::liveSteerInUs();
+    if (point == "low") params.epa_low_us = steer;
+    else if (point == "center") params.epa_center_us = steer;
+    else if (point == "high") params.epa_high_us = steer;
+    // No throttle input on JG-03: throttle points keep their stored value.
+    else if (point != "t_low" && point != "t_center" && point != "t_high") return error(cmd, "invalid_point");
+    return epaResponse(cmd, params);
+  }
+  if (cmd == "save_epa") return jg01SaveActive(params) ? epaResponse(cmd, params) : error(cmd, "save_failed");
   if (cmd.startsWith("ota_")) return error(cmd, "ota_not_supported");
   if (cmd.startsWith("dual_servo")) return error(cmd, "dual_servo_not_available_on_current_hardware");
   return error(cmd, cmd.length() ? "unknown_cmd" : "missing_cmd");

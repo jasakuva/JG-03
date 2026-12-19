@@ -5,9 +5,12 @@
 // The parameter names intentionally mirror JG-01. The Flutter application uses
 // these names as the stable wire-level API, even though the implementation runs
 // on a different MCU and sensor.
+//
+// Defaults are the values JG-01 really runs with on a fresh profile (the
+// defaults of its loadSettingsProfile_2(), not of params_list.h).
 struct JG01ControlParams {
-  float gain = 0.0f;
-  int gyro_avg = 0;
+  float gain = 1.0f;
+  int gyro_avg = 3;
   float steering_prio = 0.0f;
   float steer_prio_thr = 0.40f;
   float steer_prio_str = 0.50f;
@@ -15,24 +18,24 @@ struct JG01ControlParams {
   float st_prio_2_gain = 0.0f;
   int debug_serial = 0;
   float correction_exp = 1.0f;
-  int gyro_lp_hz = 20;
-  int derivative_lp_hz = 20;
-  int steer_in_lp_hz = 20;
-  int steer_out_lp_hz = 20;
+  int gyro_lp_hz = 0;
+  int derivative_lp_hz = 60;
+  int steer_in_lp_hz = 40;
+  int steer_out_lp_hz = 40;
   float pid_p = 5.0f;
-  float pid_d = 1.0f;
+  float pid_d = 0.0f;
   float wobble_det_a = 0.2f;
   float dd_min_steer = 0.05f;
-  float dd_min_yaw = 10.0f;
-  float dd_multiplier = 1.0f;
-  float max_d_corr = 0.05f;
-  float corr_lp_hz = 5.0f;
-  float acc_lat_multip = 10.0f;
+  float dd_min_yaw = 15.0f;
+  float dd_multiplier = 0.0f;
+  float max_d_corr = 13.0f;
+  float corr_lp_hz = 60.0f;
+  float acc_lat_multip = 0.0f;
   int imu_orientation = 0;
   int imu_r_filt_hz = 68;
   int imu_a12_filt_hz = 68;
   int imu_a3_filt_hz = 68;
-  int rollmaxcorr = 10;
+  int rollmaxcorr = 13;
   int dual_servo_enabled = 0;
   int receiver_input_mode = 0;
   int servo_hz = 200;

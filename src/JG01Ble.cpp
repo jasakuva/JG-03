@@ -4,12 +4,15 @@
 #include "JG01SettingsStore.h"
 
 namespace {
-// These UUIDs are the existing Flutter application's wire-level contract.
-constexpr char SERVICE_UUID[] = "12345678-1234-1234-1234-1234567890AB";
-constexpr char RX_UUID[] = "12345678-1234-1234-1234-1234567890AC";
-constexpr char TX_UUID[] = "12345678-1234-1234-1234-1234567890AD";
-constexpr char OTA_CONTROL_UUID[] = "12345678-1234-1234-1234-1234567890AE";
-constexpr char OTA_DATA_UUID[] = "12345678-1234-1234-1234-1234567890AF";
+// These UUIDs are the JasaGyro mobile app's wire-level contract (same as JG-01,
+// see JG-01/jasagyro_app/lib/main.dart). Do not change them.
+constexpr char SERVICE_UUID[] = "7f2c0001-8f4d-4b6a-9b2a-0f5a6d7e0001";
+constexpr char RX_UUID[] = "7f2c0002-8f4d-4b6a-9b2a-0f5a6d7e0001";
+constexpr char TX_UUID[] = "7f2c0003-8f4d-4b6a-9b2a-0f5a6d7e0001";
+constexpr char OTA_CONTROL_UUID[] = "7f2c0004-8f4d-4b6a-9b2a-0f5a6d7e0001";
+constexpr char OTA_DATA_UUID[] = "7f2c0005-8f4d-4b6a-9b2a-0f5a6d7e0001";
+// Like JG-01: replies longer than this are split into JSON chunk notifications.
+constexpr size_t BLE_CHUNK_DATA_LEN = 96;
 BLEService service(SERVICE_UUID); BLECharacteristic rx(RX_UUID), tx(TX_UUID), otaControl(OTA_CONTROL_UUID), otaData(OTA_DATA_UUID);
 volatile bool pending = false; String request; bool connected = false; bool authenticated = false; JG01ControlParams* active = nullptr;
 String jsonStringField(const String& json, const char* name) {
@@ -78,10 +81,24 @@ void applyFlutterSet(const String& json, JG01ControlParams& params) {
     if (value.length()) jg01SetText(params, name, value, nullptr);
   }
 }
-void notify(const String& text) { if (!connected) return; if (text.length() <= 180) { tx.notify(text.c_str()); return; } for (size_t pos = 0; pos < text.length(); pos += 96) { String part = text.substring(pos, min(pos + 96, text.length())); String chunk = "{\"type\":\"chunk\",\"seq\":" + String(pos / 96) + ",\"last\":" + String(pos + 96 >= text.length() ? "true" : "false") + ",\"data\":\""; part.replace("\\", "\\\\"); part.replace("\"", "\\\""); chunk += part + "\"}"; tx.notify(chunk.c_str()); delay(20); } }
-void onConnect(uint16_t) { connected = true; authenticated = false; }
-void onDisconnect(uint16_t, uint8_t) { connected = false; authenticated = false; Bluefruit.Advertising.start(0); }
-void onWrite(uint16_t, BLECharacteristic*, uint8_t* data, uint16_t len) { request = String((char*)data).substring(0, len); pending = true; }
+void bleLog(const String& text) { Serial.print("BLE: "); Serial.println(text); }
+void notify(const String& text) { if (!connected) { bleLog("notify skipped, not connected"); return; } { BLEConnection* conn = Bluefruit.Connection(Bluefruit.connHandle()); bleLog(String("notify len=") + text.length() + " cccd=" + (tx.notifyEnabled() ? 1 : 0) + " mtu=" + (conn ? conn->getMtu() : 0) + " text=" + text.substring(0, 80)); } if (text.length() <= BLE_CHUNK_DATA_LEN) { bool ok = tx.notify(text.c_str()); bleLog(String("notify result=") + (ok ? 1 : 0)); return; } for (size_t pos = 0; pos < text.length(); pos += BLE_CHUNK_DATA_LEN) { if (!connected) return; String part = text.substring(pos, min(pos + BLE_CHUNK_DATA_LEN, text.length())); String chunk = "{\"type\":\"chunk\",\"seq\":" + String(pos / BLE_CHUNK_DATA_LEN) + ",\"last\":" + String(pos + BLE_CHUNK_DATA_LEN >= text.length() ? "true" : "false") + ",\"data\":\""; part.replace("\\", "\\\\"); part.replace("\"", "\\\""); chunk += part + "\"}"; tx.notify(chunk.c_str()); delay(20); } }
+void onConnect(uint16_t conn) { connected = true; authenticated = false; bleLog(String("connected handle=") + conn); }
+void onCccdWrite(uint16_t, BLECharacteristic*, uint16_t value) { bleLog(String("tx cccd=") + value); }
+void onDisconnect(uint16_t, uint8_t reason) { bleLog(String("disconnected reason=0x") + String(reason, HEX)); connected = false; authenticated = false; Bluefruit.Advertising.start(0); }
+void processRequest(const String& current, JG01ControlParams& params);
+void onWrite(uint16_t, BLECharacteristic*, uint8_t* data, uint16_t len) {
+  // BLE write data is not null-terminated: copy exactly len bytes.
+  if (len == 0) return;
+  String value;
+  value.reserve(len);
+  for (uint16_t i = 0; i < len; ++i) value += (char)data[i];
+  bleLog(String("rx write len=") + len + " " + value);
+  // Handle the request right here in Bluefruit's callback task, so replies do
+  // not depend on the main control loop running (a stalled loop() previously
+  // meant the app never got its auth reply).
+  if (active) processRequest(value, *active);
+}
 void setupAdvertising() {
   Bluefruit.Advertising.clearData();
   Bluefruit.ScanResponse.clearData();
@@ -97,8 +114,13 @@ void setupAdvertising() {
 }
 }
 namespace JG01Ble {
-void begin(JG01ControlParams& params) { active = &params; if (!params.device_pwd.length()) params.device_pwd = "12345678"; String name = params.device_ssid; if (!name.length()) name = "JG03"; Bluefruit.configUuid128Count(5); Bluefruit.begin(); Bluefruit.setName(name.c_str()); Bluefruit.setTxPower(4); Bluefruit.Periph.setConnectCallback(onConnect); Bluefruit.Periph.setDisconnectCallback(onDisconnect); service.begin(); rx.setProperties(CHR_PROPS_WRITE | CHR_PROPS_WRITE_WO_RESP); rx.setPermission(SECMODE_OPEN, SECMODE_OPEN); rx.setMaxLen(244); rx.setWriteCallback(onWrite); rx.begin(); tx.setProperties(CHR_PROPS_READ | CHR_PROPS_NOTIFY); tx.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS); tx.setMaxLen(244); tx.begin(); tx.write("{\"ok\":true,\"status\":\"ready\"}"); otaControl.setProperties(CHR_PROPS_WRITE | CHR_PROPS_WRITE_WO_RESP); otaControl.setMaxLen(244); otaControl.begin(); otaData.setProperties(CHR_PROPS_WRITE | CHR_PROPS_WRITE_WO_RESP); otaData.setMaxLen(244); otaData.begin(); setupAdvertising(); }
-void loop(JG01ControlParams& params) { if (!pending) return; noInterrupts(); String current = request; request = ""; pending = false; interrupts(); const String command = jsonStringField(current, "cmd"); if (command == "get") { notify(flutterSettings(params)); return; } if (command == "set") { applyFlutterSet(current, params); jg01SaveActive(params); notify("{\"type\":\"ack\"}"); return; } if (command == "auth") { String password = jsonStringField(current, "password"); if (!password.length()) password = jsonStringField(current, "pwd"); String configured = params.device_pwd; configured.trim(); if (!configured.length()) configured = "12345678"; if (password == configured) { authenticated = true; notify("{\"ok\":true,\"cmd\":\"auth\"}"); } else { authenticated = false; notify("{\"ok\":false,\"cmd\":\"auth\",\"error\":\"invalid_password\"}"); } return; } notify(JG01SettingsApi::handle(current, params)); }
+void begin(JG01ControlParams& params) { active = &params; if (!params.device_pwd.length()) params.device_pwd = "12345678"; String name = params.device_ssid; if (!name.length()) name = "JG03"; Bluefruit.configUuid128Count(5); /* Large ATT MTU (247) like JG-01 setMTU(185); default 23 truncates JSON replies. */ Bluefruit.configPrphBandwidth(BANDWIDTH_MAX); Bluefruit.begin(); Bluefruit.setName(name.c_str()); Bluefruit.setTxPower(4); Bluefruit.Periph.setConnectCallback(onConnect); Bluefruit.Periph.setDisconnectCallback(onDisconnect); service.begin(); rx.setProperties(CHR_PROPS_WRITE | CHR_PROPS_WRITE_WO_RESP); rx.setPermission(SECMODE_OPEN, SECMODE_OPEN); rx.setMaxLen(244); rx.setWriteCallback(onWrite); rx.begin(); tx.setProperties(CHR_PROPS_READ | CHR_PROPS_NOTIFY); tx.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS); tx.setMaxLen(244); tx.setCccdWriteCallback(onCccdWrite); tx.begin(); tx.write("{\"ok\":true,\"status\":\"ready\"}"); otaControl.setProperties(CHR_PROPS_WRITE | CHR_PROPS_WRITE_WO_RESP); otaControl.setMaxLen(244); otaControl.begin(); otaData.setProperties(CHR_PROPS_WRITE | CHR_PROPS_WRITE_WO_RESP); otaData.setMaxLen(244); otaData.begin(); setupAdvertising(); }
+void loop(JG01ControlParams&) {}
+}
+namespace {
+void processRequest(const String& current, JG01ControlParams& params) { const String command = jsonStringField(current, "cmd"); if (command == "auth") { String password = jsonStringField(current, "password"); if (!password.length()) password = jsonStringField(current, "pwd"); String configured = params.device_pwd; configured.trim(); if (!configured.length()) configured = "12345678"; bleLog(String("auth got len=") + password.length() + " expected len=" + configured.length() + (password == configured ? " MATCH" : " MISMATCH")); if (password == configured) { authenticated = true; notify("{\"ok\":true,\"cmd\":\"auth\"}"); } else { authenticated = false; notify("{\"ok\":false,\"cmd\":\"auth\",\"error\":\"invalid_password\"}"); } return; } { String configured = params.device_pwd; configured.trim(); if (configured.length() > 0 && !authenticated) { notify("{\"ok\":false,\"cmd\":\"" + command + "\",\"error\":\"not_authenticated\"}"); return; } } if (command == "get") { notify(flutterSettings(params)); return; } if (command == "set") { applyFlutterSet(current, params); jg01SaveActive(params); notify("{\"type\":\"ack\"}"); return; } notify(JG01SettingsApi::handle(current, params)); }
+}
+namespace JG01Ble {
 bool isConnected() { return connected; }
 String deviceName() { char name[32] = {}; Bluefruit.getName(name, sizeof(name)); return String(name); }
 }

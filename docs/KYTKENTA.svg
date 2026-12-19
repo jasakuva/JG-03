@@ -1,0 +1,44 @@
+<html><body style="margin:0;background:#fff"><svg xmlns="http://www.w3.org/2000/svg" width="1000" height="620" font-family="Segoe UI,Arial,sans-serif" font-size="15">
+<text x="500" y="34" text-anchor="middle" font-size="22" font-weight="bold" fill="#1f4e79">JG-03 kytkentä – XIAO nRF52840 Sense (ylhäältä, USB-C ylös)</text>
+<!-- board -->
+<rect x="390" y="80" width="220" height="330" rx="14" fill="#2b2b2b"/>
+<rect x="465" y="62" width="70" height="34" rx="8" fill="#999"/><text x="500" y="84" text-anchor="middle" fill="#000" font-size="13">USB-C</text>
+<text x="500" y="392" text-anchor="middle" fill="#fff" font-size="13">XIAO nRF52840 Sense</text>
+<g font-size="14">
+<!-- left pins -->
+<g fill="#ffd34d"><circle cx="405" cy="120" r="8"/><circle cx="405" cy="160" r="8"/><circle cx="405" cy="200" r="8"/></g>
+<g fill="#888"><circle cx="405" cy="240" r="8"/><circle cx="405" cy="280" r="8"/><circle cx="405" cy="320" r="8"/><circle cx="405" cy="360" r="8"/></g>
+<g fill="#fff"><text x="420" y="125">D0</text><text x="420" y="165">D1</text><text x="420" y="205">D2</text><text x="420" y="245" fill="#bbb">D3</text><text x="420" y="285" fill="#bbb">D4</text><text x="420" y="325" fill="#bbb">D5</text><text x="420" y="365" fill="#bbb">D6</text></g>
+<!-- right pins -->
+<circle cx="595" cy="120" r="8" fill="#e53935"/><circle cx="595" cy="160" r="8" fill="#222" stroke="#fff"/><circle cx="595" cy="200" r="8" fill="#888"/>
+<g fill="#888"><circle cx="595" cy="240" r="8"/><circle cx="595" cy="280" r="8"/><circle cx="595" cy="320" r="8"/><circle cx="595" cy="360" r="8"/></g>
+<g fill="#fff" text-anchor="end"><text x="580" y="125">5V</text><text x="580" y="165">GND</text><text x="580" y="205" fill="#bbb">3V3</text><text x="580" y="245" fill="#bbb">D10</text><text x="580" y="285" fill="#bbb">D9</text><text x="580" y="325" fill="#bbb">D8</text><text x="580" y="365" fill="#bbb">D7</text></g>
+</g>
+<!-- receiver -->
+<rect x="40" y="90" width="200" height="140" rx="10" fill="#e8f0fa" stroke="#1f4e79" stroke-width="2"/>
+<text x="140" y="115" text-anchor="middle" font-weight="bold">RC-vastaanotin</text>
+<text x="60" y="150">CH1 ohjaus (signaali)</text><text x="60" y="185">CH3 gain (signaali)</text><text x="60" y="218" fill="#555">+ / − (BEC 5 V)</text>
+<path d="M240 145 H330 V120 H397" stroke="#f9a825" stroke-width="4" fill="none"/>
+<path d="M240 180 H350 V160 H397" stroke="#1e88e5" stroke-width="4" fill="none"/>
+<text x="250" y="138" font-size="13" fill="#b57b00">ohjaus → D0</text><text x="250" y="200" font-size="13" fill="#1565c0">gain → D1</text>
+<!-- servo -->
+<rect x="40" y="300" width="200" height="110" rx="10" fill="#eef7ee" stroke="#2e7d32" stroke-width="2"/>
+<text x="140" y="325" text-anchor="middle" font-weight="bold">Ohjausservo</text>
+<text x="60" y="358">signaali</text><text x="60" y="392" fill="#555">+ / − suoraan BEC:ltä</text>
+<path d="M240 353 H340 V200 H397" stroke="#43a047" stroke-width="4" fill="none"/>
+<text x="250" y="373" font-size="13" fill="#2e7d32">D2 → servo</text>
+<!-- power -->
+<rect x="740" y="90" width="230" height="110" rx="10" fill="#fdecea" stroke="#c62828" stroke-width="2"/>
+<text x="855" y="115" text-anchor="middle" font-weight="bold">Virta (vastaanottimen BEC)</text>
+<text x="760" y="150">+5 V → 5V</text><text x="760" y="182">− → GND</text>
+<path d="M740 145 H660 V120 H603" stroke="#e53935" stroke-width="4" fill="none"/><path d="M740 177 H680 V160 H603" stroke="#222" stroke-width="4" fill="none"/>
+<!-- notes -->
+<g font-size="14" fill="#333">
+<text x="40" y="460" font-weight="bold" fill="#1f4e79">Huomiot</text>
+<text x="40" y="488">• Kaikilla (vastaanotin, servo, XIAO) on yhteinen GND.</text>
+<text x="40" y="512">• nRF52840:n pinnit eivät kestä 5 V:ta: vastaanottimen signaalin on oltava 3,3 V (yleensä on). 5 V signaaliin jännitteenjako.</text>
+<text x="40" y="536">• Servon virta otetaan BEC:ltä/vastaanottimen kiskosta, ei XIAO:n kautta. XIAO antaa vain 3,3 V signaalin.</text>
+<text x="40" y="560">• Pinnit määritellään src/main.cpp: ControlInputPin = D0, GainInputPin = D1, ServoOutputPin = D2.</text>
+<text x="40" y="584">• Gain-kanavan puuttuessa gyro on pois ja ohjaus kulkee läpi; ohjauskanavan puuttuessa servo keskelle (1500 µs).</text>
+</g>
+</svg></body></html>
