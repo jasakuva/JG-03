@@ -82,10 +82,19 @@ void notify(const String& text) { if (!connected) return; if (text.length() <= 1
 void onConnect(uint16_t) { connected = true; authenticated = false; }
 void onDisconnect(uint16_t, uint8_t) { connected = false; authenticated = false; Bluefruit.Advertising.start(0); }
 void onWrite(uint16_t, BLECharacteristic*, uint8_t* data, uint16_t len) { request = String((char*)data).substring(0, len); pending = true; }
-void setupAdvertising() { Bluefruit.Advertising.addService(service); Bluefruit.ScanResponse.addName(); Bluefruit.Advertising.restartOnDisconnect(true); Bluefruit.Advertising.setInterval(32, 244); Bluefruit.Advertising.start(0); }
+void setupAdvertising() {
+  Bluefruit.Advertising.clearData();
+  Bluefruit.ScanResponse.clearData();
+  Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
+  Bluefruit.Advertising.addUuid(BLEUuid(SERVICE_UUID));
+  Bluefruit.ScanResponse.addName();
+  Bluefruit.Advertising.restartOnDisconnect(true);
+  Bluefruit.Advertising.setInterval(32, 244);
+  Bluefruit.Advertising.start(0);
+}
 }
 namespace JG01Ble {
-void begin(JG01ControlParams& params) { active = &params; if (!params.device_pwd.length()) params.device_pwd = "12345678"; String name = params.device_ssid; if (!name.length()) name = "JG03"; Bluefruit.begin(); Bluefruit.setName(name.c_str()); Bluefruit.setTxPower(4); Bluefruit.Periph.setConnectCallback(onConnect); Bluefruit.Periph.setDisconnectCallback(onDisconnect); service.begin(); rx.setProperties(CHR_PROPS_WRITE | CHR_PROPS_WRITE_WO_RESP); rx.setPermission(SECMODE_OPEN, SECMODE_OPEN); rx.setMaxLen(244); rx.setWriteCallback(onWrite); rx.begin(); tx.setProperties(CHR_PROPS_READ | CHR_PROPS_NOTIFY); tx.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS); tx.setMaxLen(244); tx.begin(); tx.write("{\"ok\":true,\"status\":\"ready\"}"); otaControl.setProperties(CHR_PROPS_WRITE | CHR_PROPS_WRITE_WO_RESP); otaControl.setMaxLen(244); otaControl.begin(); otaData.setProperties(CHR_PROPS_WRITE | CHR_PROPS_WRITE_WO_RESP); otaData.setMaxLen(244); otaData.begin(); setupAdvertising(); }
+void begin(JG01ControlParams& params) { active = &params; if (!params.device_pwd.length()) params.device_pwd = "12345678"; String name = params.device_ssid; if (!name.length()) name = "JG03"; Bluefruit.configUuid128Count(1); Bluefruit.begin(); Bluefruit.setName(name.c_str()); Bluefruit.setTxPower(4); Bluefruit.Periph.setConnectCallback(onConnect); Bluefruit.Periph.setDisconnectCallback(onDisconnect); service.begin(); rx.setProperties(CHR_PROPS_WRITE | CHR_PROPS_WRITE_WO_RESP); rx.setPermission(SECMODE_OPEN, SECMODE_OPEN); rx.setMaxLen(244); rx.setWriteCallback(onWrite); rx.begin(); tx.setProperties(CHR_PROPS_READ | CHR_PROPS_NOTIFY); tx.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS); tx.setMaxLen(244); tx.begin(); tx.write("{\"ok\":true,\"status\":\"ready\"}"); otaControl.setProperties(CHR_PROPS_WRITE | CHR_PROPS_WRITE_WO_RESP); otaControl.setMaxLen(244); otaControl.begin(); otaData.setProperties(CHR_PROPS_WRITE | CHR_PROPS_WRITE_WO_RESP); otaData.setMaxLen(244); otaData.begin(); setupAdvertising(); }
 void loop(JG01ControlParams& params) { if (!pending) return; noInterrupts(); String current = request; request = ""; pending = false; interrupts(); const String command = jsonStringField(current, "cmd"); if (command == "get") { notify(flutterSettings(params)); return; } if (command == "set") { applyFlutterSet(current, params); jg01SaveActive(params); notify("{\"type\":\"ack\"}"); return; } if (command == "auth") { String password = jsonStringField(current, "password"); if (!password.length()) password = jsonStringField(current, "pwd"); String configured = params.device_pwd; configured.trim(); if (!configured.length()) configured = "12345678"; if (password == configured) { authenticated = true; notify("{\"ok\":true,\"cmd\":\"auth\"}"); } else { authenticated = false; notify("{\"ok\":false,\"cmd\":\"auth\",\"error\":\"invalid_password\"}"); } return; } notify(JG01SettingsApi::handle(current, params)); }
 bool isConnected() { return connected; }
 String deviceName() { char name[32] = {}; Bluefruit.getName(name, sizeof(name)); return String(name); }
