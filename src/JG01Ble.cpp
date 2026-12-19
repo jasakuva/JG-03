@@ -86,7 +86,10 @@ void setupAdvertising() {
   Bluefruit.Advertising.clearData();
   Bluefruit.ScanResponse.clearData();
   Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
-  Bluefruit.Advertising.addUuid(BLEUuid(SERVICE_UUID));
+  // Use the already initialized service UUID. Constructing a temporary
+  // BLEUuid from the string here leaves Bluefruit without its parsed 128-bit
+  // UUID buffer, so the service may not appear in the advertising packet.
+  Bluefruit.Advertising.addService(service);
   Bluefruit.ScanResponse.addName();
   Bluefruit.Advertising.restartOnDisconnect(true);
   Bluefruit.Advertising.setInterval(32, 244);
